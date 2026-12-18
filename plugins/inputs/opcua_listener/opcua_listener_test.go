@@ -4,12 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	gopcua "github.com/gopcua/opcua"
+	"github.com/gopcua/opcua/id"
+	"github.com/gopcua/opcua/server"
 	"github.com/gopcua/opcua/ua"
+	"github.com/gopcua/opcua/uasc"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go/wait"
 
@@ -1529,4 +1534,410 @@ func TestProcessNotificationsSurvivesNilValueAndError(t *testing.T) {
 	v, ok := m.GetField("TestValue")
 	require.True(t, ok)
 	require.InDelta(t, 42.0, v, 0.001)
+}
+
+func TestConditionRefreshConfig(t *testing.T) {
+	tests := []struct {
+		name     string
+		option   string
+		expected bool
+	}{
+		{name: "default"},
+		{name: "disabled", option: "condition_refresh = false"},
+		{name: "enabled", option: "condition_refresh = true", expected: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := config.NewConfig()
+			require.NoError(t, c.LoadConfigData([]byte("[[inputs.opcua_listener]]\n"+tt.option), config.EmptySourcePath))
+			require.Len(t, c.Inputs, 1)
+
+			plugin, ok := c.Inputs[0].Input.(*OpcUaListener)
+			require.True(t, ok)
+			require.Equal(t, tt.expected, plugin.ConditionRefresh)
+		})
+	}
+}
+
+type fakeMethodCaller struct {
+	requests []*ua.CallMethodRequest
+	call     func(ctx context.Context) (*ua.CallMethodResult, error)
+}
+
+func (f *fakeMethodCaller) Call(ctx context.Context, req *ua.CallMethodRequest) (*ua.CallMethodResult, error) {
+	f.requests = append(f.requests, req)
+	return f.call(ctx)
+}
+
+func newConditionRefreshClient(logger telegraf.Logger, enabled bool) *subscribeClient {
+	return &subscribeClient{
+		OpcUAInputClient: &input.OpcUAInputClient{Log: logger},
+		Config: subscribeClientConfig{
+			InputClientConfig: input.InputClientConfig{
+				OpcUAClientConfig: opcua.OpcUAClientConfig{RequestTimeout: config.Duration(100 * time.Millisecond)},
+			},
+			ConditionRefresh: enabled,
+		},
+	}
+}
+
+func TestConditionRefreshRequest(t *testing.T) {
+	caller := &fakeMethodCaller{
+		call: func(context.Context) (*ua.CallMethodResult, error) {
+			return &ua.CallMethodResult{StatusCode: ua.StatusOK}, nil
+		},
+	}
+	logger := &testutil.CaptureLogger{}
+	newConditionRefreshClient(logger, true).refreshConditions(t.Context(), caller, 42, 1)
+
+	require.Len(t, caller.requests, 1)
+	req := caller.requests[0]
+	require.Equal(t, "i=2782", req.ObjectID.String())
+	require.Equal(t, "i=3875", req.MethodID.String())
+	require.Len(t, req.InputArguments, 1)
+	require.Equal(t, ua.TypeIDUint32, req.InputArguments[0].Type())
+	require.Equal(t, uint32(42), req.InputArguments[0].Value())
+
+	require.Empty(t, logger.Warnings())
+	messages := logger.Messages()
+	require.Len(t, messages, 1)
+	require.Contains(t, messages[0].String(), "Condition refresh for subscription 42 succeeded")
+}
+
+func TestConditionRefreshNotCalled(t *testing.T) {
+	tests := []struct {
+		name       string
+		enabled    bool
+		eventItems int
+	}{
+		{name: "disabled", eventItems: 1},
+		{name: "no active event item", enabled: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			caller := &fakeMethodCaller{}
+			logger := &testutil.CaptureLogger{}
+			newConditionRefreshClient(logger, tt.enabled).refreshConditions(t.Context(), caller, 42, tt.eventItems)
+			require.Empty(t, caller.requests)
+			require.Empty(t, logger.Messages())
+		})
+	}
+}
+
+func TestConditionRefreshFailure(t *testing.T) {
+	tests := []struct {
+		name     string
+		call     func(ctx context.Context) (*ua.CallMethodResult, error)
+		expected string
+	}{
+		{
+			name: "method status",
+			call: func(context.Context) (*ua.CallMethodResult, error) {
+				return &ua.CallMethodResult{StatusCode: ua.StatusBadMethodInvalid}, nil
+			},
+			expected: "0x80750000",
+		},
+		{
+			name: "service status",
+			call: func(context.Context) (*ua.CallMethodResult, error) {
+				return nil, ua.StatusBadServiceUnsupported
+			},
+			expected: "0x800B0000",
+		},
+		{
+			name: "other error",
+			call: func(context.Context) (*ua.CallMethodResult, error) {
+				return nil, errors.New("connection lost")
+			},
+			expected: "connection lost",
+		},
+		{
+			name: "timeout",
+			call: func(ctx context.Context) (*ua.CallMethodResult, error) {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(5 * time.Second):
+					return nil, errors.New("call is not bounded")
+				}
+			},
+			expected: context.DeadlineExceeded.Error(),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			caller := &fakeMethodCaller{call: tt.call}
+			logger := &testutil.CaptureLogger{}
+			newConditionRefreshClient(logger, true).refreshConditions(t.Context(), caller, 42, 1)
+			require.Len(t, caller.requests, 1)
+			warnings := logger.Warnings()
+			require.Len(t, warnings, 1)
+			require.Contains(t, warnings[0], tt.expected)
+		})
+	}
+}
+
+// newRefreshTestServer returns an in-process server with a single variable. As
+// the server does not support events, requests for event items are answered
+// with the given status.
+func newRefreshTestServer(t *testing.T, eventItemStatus ua.StatusCode) (srv *server.Server, endpoint string, variable *ua.NodeID) {
+	t.Helper()
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := l.Addr().(*net.TCPAddr).Port
+	require.NoError(t, l.Close())
+
+	srv = server.New(
+		server.EnableSecurity("None", ua.MessageSecurityModeNone),
+		server.EnableAuthMode(ua.UserTokenTypeAnonymous),
+		server.EndPoint("127.0.0.1", port),
+	)
+	ns := server.NewNodeNameSpace(srv, "telegraf-test")
+	srv.AddNamespace(ns)
+	variable = ua.NewStringNodeID(ns.ID(), "value")
+	ns.AddNode(server.NewVariableNode(variable, "value", int32(23)))
+
+	srv.RegisterHandler(id.CreateMonitoredItemsRequest_Encoding_DefaultBinary,
+		func(sc *uasc.SecureChannel, r ua.Request, reqID uint32) (ua.Response, error) {
+			req := r.(*ua.CreateMonitoredItemsRequest)
+			if req.ItemsToCreate[0].ItemToMonitor.AttributeID != ua.AttributeIDEventNotifier {
+				return srv.MonitoredItemService.CreateMonitoredItems(sc, r, reqID)
+			}
+			results := make([]*ua.MonitoredItemCreateResult, 0, len(req.ItemsToCreate))
+			for i := range req.ItemsToCreate {
+				results = append(results, &ua.MonitoredItemCreateResult{
+					StatusCode:      eventItemStatus,
+					MonitoredItemID: uint32(1000 + i),
+					FilterResult:    ua.NewExtensionObject(nil),
+				})
+			}
+			return &ua.CreateMonitoredItemsResponse{
+				ResponseHeader:  goodResponseHeader(r),
+				Results:         results,
+				DiagnosticInfos: make([]*ua.DiagnosticInfo, 0),
+			}, nil
+		},
+	)
+
+	return srv, fmt.Sprintf("opc.tcp://127.0.0.1:%d", port), variable
+}
+
+func goodResponseHeader(r ua.Request) *ua.ResponseHeader {
+	return &ua.ResponseHeader{
+		Timestamp:          time.Now(),
+		RequestHandle:      r.Header().RequestHandle,
+		ServiceResult:      ua.StatusOK,
+		ServiceDiagnostics: &ua.DiagnosticInfo{},
+		StringTable:        make([]string, 0),
+		AdditionalHeader:   ua.NewExtensionObject(nil),
+	}
+}
+
+func startRefreshTestServer(t *testing.T, srv *server.Server, endpoint string) {
+	t.Helper()
+	require.NoError(t, srv.Start(context.Background()))
+	t.Cleanup(func() { srv.Close() })
+	require.Eventually(t, func() bool {
+		c, err := net.DialTimeout("tcp", strings.TrimPrefix(endpoint, "opc.tcp://"), 100*time.Millisecond)
+		if err != nil {
+			return false
+		}
+		return c.Close() == nil
+	}, 5*time.Second, 20*time.Millisecond)
+}
+
+func newRefreshTestPlugin(endpoint string, enabled bool, logger telegraf.Logger) *OpcUaListener {
+	plugin := &OpcUaListener{Log: logger}
+	plugin.Endpoint = endpoint
+	plugin.SecurityPolicy = "None"
+	plugin.SecurityMode = "None"
+	plugin.AuthMethod = "Anonymous"
+	plugin.ConnectTimeout = config.Duration(5 * time.Second)
+	plugin.RequestTimeout = config.Duration(5 * time.Second)
+	plugin.SubscriptionInterval = config.Duration(50 * time.Millisecond)
+	plugin.MetricName = "opcua"
+	plugin.Timestamp = input.TimestampSourceTelegraf
+	plugin.ConditionRefresh = enabled
+	plugin.EventGroups = []input.EventGroupSettings{{
+		EventTypeNode:  input.EventNodeSettings{Namespace: "0", IdentifierType: "i", Identifier: "2041"},
+		NodeIDSettings: []input.EventNodeSettings{{Namespace: "0", IdentifierType: "i", Identifier: "2253"}},
+		Fields:         []string{"EventId"},
+	}}
+	return plugin
+}
+
+func TestConditionRefreshStartMonitoring(t *testing.T) {
+	tests := []struct {
+		name            string
+		enabled         bool
+		eventItemStatus ua.StatusCode
+		expectedCalls   int
+	}{
+		{name: "disabled", eventItemStatus: ua.StatusOK},
+		{name: "event item failed", enabled: true, eventItemStatus: ua.StatusBadNodeIDUnknown},
+		{name: "failing call", enabled: true, eventItemStatus: ua.StatusOK, expectedCalls: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, endpoint, variable := newRefreshTestServer(t, tt.eventItemStatus)
+			var mu sync.Mutex
+			var calls int
+			srv.RegisterHandler(id.CallRequest_Encoding_DefaultBinary,
+				func(_ *uasc.SecureChannel, r ua.Request, _ uint32) (ua.Response, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					calls++
+					header := goodResponseHeader(r)
+					header.ServiceResult = ua.StatusBadServiceUnsupported
+					return &ua.ServiceFault{ResponseHeader: header}, nil
+				},
+			)
+			startRefreshTestServer(t, srv, endpoint)
+
+			logger := &testutil.CaptureLogger{}
+			plugin := newRefreshTestPlugin(endpoint, tt.enabled, logger)
+			plugin.RootNodes = []input.NodeSettings{{
+				FieldName:      "value",
+				Namespace:      fmt.Sprint(variable.Namespace()),
+				IdentifierType: "s",
+				Identifier:     "value",
+			}}
+			require.NoError(t, plugin.Init())
+
+			var acc testutil.Accumulator
+			require.NoError(t, plugin.Start(&acc))
+			defer plugin.Stop()
+
+			mu.Lock()
+			require.Equal(t, tt.expectedCalls, calls)
+			mu.Unlock()
+			warnings := strings.Join(logger.Warnings(), "\n")
+			if tt.expectedCalls > 0 {
+				require.Contains(t, warnings, "Condition refresh for subscription")
+				require.Contains(t, warnings, "0x800B0000")
+			} else {
+				require.NotContains(t, warnings, "Condition refresh")
+			}
+
+			// Data must still be collected, including later changes
+			require.Eventually(t, func() bool { return acc.NMetrics() > 0 }, 5*time.Second, 10*time.Millisecond)
+			received := acc.NMetrics()
+			srv.MonitoredItemService.ChangeNotification(variable)
+			require.Eventually(t, func() bool { return acc.NMetrics() > received }, 5*time.Second, 10*time.Millisecond)
+		})
+	}
+}
+
+func TestConditionRefreshLargeReplay(t *testing.T) {
+	// Replay more events than the channels can hold and only answer the call
+	// once the client stopped publishing because the channels are full. The
+	// startup must neither block nor lose events.
+	const total = 250
+
+	srv, endpoint, _ := newRefreshTestServer(t, ua.StatusOK)
+
+	var mu sync.Mutex
+	var subscriptionID uint32
+	var sent, sentAtResponse int
+	var pending func() // answers the outstanding publish request
+	published := make(chan struct{}, total)
+
+	srv.RegisterHandler(id.PublishRequest_Encoding_DefaultBinary,
+		func(sc *uasc.SecureChannel, r ua.Request, reqID uint32) (ua.Response, error) {
+			respond := func() {
+				events := ua.NewExtensionObject(&ua.EventNotificationList{
+					Events: []*ua.EventFieldList{{
+						EventFields: []*ua.Variant{ua.MustVariant([]byte{0xAB, byte(sent)})},
+					}},
+				})
+				events.UpdateMask()
+				sent++
+				_ = sc.SendResponseWithContext(context.Background(), reqID, &ua.PublishResponse{
+					ResponseHeader: goodResponseHeader(r),
+					SubscriptionID: subscriptionID,
+					NotificationMessage: &ua.NotificationMessage{
+						SequenceNumber:   uint32(sent),
+						PublishTime:      time.Now(),
+						NotificationData: []*ua.ExtensionObject{events},
+					},
+					AvailableSequenceNumbers: make([]uint32, 0),
+					Results:                  make([]ua.StatusCode, len(r.(*ua.PublishRequest).SubscriptionAcknowledgements)),
+					DiagnosticInfos:          make([]*ua.DiagnosticInfo, 0),
+				})
+				published <- struct{}{}
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case subscriptionID == 0:
+				pending = respond
+			case sent < total:
+				respond()
+			}
+			return nil, nil
+		},
+	)
+	srv.RegisterHandler(id.CallRequest_Encoding_DefaultBinary,
+		func(sc *uasc.SecureChannel, r ua.Request, reqID uint32) (ua.Response, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			subscriptionID = r.(*ua.CallRequest).MethodsToCall[0].InputArguments[0].Value().(uint32)
+			if pending != nil {
+				pending()
+			}
+			go func() {
+				for stalled := false; !stalled; {
+					select {
+					case <-published:
+					case <-time.After(500 * time.Millisecond):
+						stalled = true
+					}
+				}
+				mu.Lock()
+				sentAtResponse = sent
+				mu.Unlock()
+				_ = sc.SendResponseWithContext(context.Background(), reqID, &ua.CallResponse{
+					ResponseHeader: goodResponseHeader(r),
+					Results: []*ua.CallMethodResult{{
+						StatusCode:                   ua.StatusOK,
+						InputArgumentResults:         make([]ua.StatusCode, 0),
+						InputArgumentDiagnosticInfos: make([]*ua.DiagnosticInfo, 0),
+						OutputArguments:              make([]*ua.Variant, 0),
+					}},
+					DiagnosticInfos: make([]*ua.DiagnosticInfo, 0),
+				})
+			}()
+			return nil, nil
+		},
+	)
+	startRefreshTestServer(t, srv, endpoint)
+
+	logger := &testutil.CaptureLogger{}
+	plugin := newRefreshTestPlugin(endpoint, true, logger)
+	require.NoError(t, plugin.Init())
+
+	var acc testutil.Accumulator
+	require.NoError(t, plugin.Start(&acc))
+	defer plugin.Stop()
+	require.Empty(t, logger.Warnings())
+
+	// Make sure the client was really stalled when the call was answered
+	mu.Lock()
+	require.Greater(t, sentAtResponse, 200)
+	require.Less(t, sentAtResponse, total)
+	mu.Unlock()
+
+	require.Eventually(t, func() bool { return acc.NMetrics() >= total }, 5*time.Second, 10*time.Millisecond)
+	metrics := acc.GetTelegrafMetrics()
+	require.Len(t, metrics, total)
+	for i, m := range metrics {
+		require.Equal(t, map[string]any{"EventId": fmt.Sprintf("ab%02x", i)}, m.Fields())
+		require.Equal(t, map[string]string{"node_id": "i=2253", "source": endpoint}, m.Tags())
+	}
 }

@@ -72,6 +72,10 @@ to use them.
   ## Therefore, always refer to the hardware/software documentation of your server to ensure the specified interval is supported.
   # subscription_interval = "100ms"
   #
+  ## Ask the server to resend all retained conditions, e.g. active alarms, after
+  ## subscribing to events. Only applies if at least one event node is monitored.
+  # condition_refresh = false
+  #
   ## Security policy, one of "None", "Basic128Rsa15", "Basic256",
   ## "Basic256Sha256", or "auto"
   # security_policy = "auto"
@@ -623,6 +627,45 @@ filter. The following configuration reports only events of the vendor type
 
   [[inputs.opcua_listener.events.node_ids]]
     id = "ns=0;i=2253"
+```
+
+#### Condition refresh
+
+Alarms which are already active when Telegraf starts are not reported until
+their next state change. With `condition_refresh = true` the plugin calls the
+`ConditionRefresh` method after subscribing, asking the server to resend all
+conditions with `Retain` set to true. The replayed events are emitted as ordinary
+event metrics without any additional tags or fields. If the server does not
+support the method or the call fails, a warning is logged and the plugin
+continues collecting data.
+
+Please note the following limitations:
+
+- The refresh is only requested when the plugin sets up its subscription. It is
+  **not** repeated after a connection loss that is recovered internally by the
+  OPC UA client library.
+- The server queues the replayed events per event node. If there are more events
+  than fit into the queue, the server might drop some of them. Set `queue_size`
+  in the event group to a value larger than the expected number of retained
+  conditions. If it is not set, `0` is requested and the server chooses the size.
+- Servers mark the start and end of a refresh with `RefreshStartEventType`
+  (`ns=0;i=2787`) and `RefreshEndEventType` (`ns=0;i=2788`) events and might send
+  them regardless of `event_type_filter`. Those events are not treated specially
+  and can show up as metrics with only a few fields.
+  When using `metricpass` on event fields, check that the field exists first as
+  shown below.
+- Startup is delayed until the server answers the call, at most for about the
+  configured `request_timeout`.
+
+The replay contains all retained conditions, including inactive ones which are
+not acknowledged yet. Check `ActiveState/Id` to identify active alarms.
+
+The following filter only passes events with a `2:CLASSNAME` of `Alarm` as well
+as the start and end events of the refresh. It requires `2:CLASSNAME` and
+`EventType` to be part of `fields`:
+
+```toml
+metricpass = '''name != "opcua_event" || ("2:CLASSNAME" in fields && fields["2:CLASSNAME"] == "Alarm") || ("EventType" in fields && fields["EventType"] in ["i=2787", "i=2788"])'''
 ```
 
 #### Event field types

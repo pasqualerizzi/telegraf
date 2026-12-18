@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gopcua/opcua"
+	"github.com/gopcua/opcua/id"
 	"github.com/gopcua/opcua/ua"
 
 	"github.com/influxdata/telegraf"
@@ -21,6 +22,12 @@ type subscribeClientConfig struct {
 	input.InputClientConfig
 	SubscriptionInterval config.Duration `toml:"subscription_interval"`
 	ConnectFailBehavior  string          `toml:"connect_fail_behavior"`
+	ConditionRefresh     bool            `toml:"condition_refresh"`
+}
+
+// methodCaller is the part of the OPC UA client required to call a method on the server
+type methodCaller interface {
+	Call(ctx context.Context, req *ua.CallMethodRequest) (*ua.CallMethodResult, error)
 }
 
 type subscribeClient struct {
@@ -286,6 +293,7 @@ func (o *subscribeClient) startMonitoring(ctx context.Context) (<-chan telegraf.
 		}
 	}
 
+	var activeEventItems int
 	if len(o.eventItemsReqs) != 0 {
 		results, err := o.monitor(ctx, o.eventItemsReqs)
 		if err != nil {
@@ -295,6 +303,7 @@ func (o *subscribeClient) startMonitoring(ctx context.Context) (<-chan telegraf.
 
 		for idx, res := range results {
 			if o.StatusCodeOK(res.StatusCode) {
+				activeEventItems++
 				continue
 			}
 			nodeID := "?"
@@ -313,7 +322,51 @@ func (o *subscribeClient) startMonitoring(ctx context.Context) (<-chan telegraf.
 
 	go o.processReceivedNotifications()
 
+	// Refresh only after starting the processing above, so the replayed events
+	// are already being consumed.
+	o.refreshConditions(ctx, o.Client, o.sub.SubscriptionID, activeEventItems)
+
 	return o.metrics, nil
+}
+
+// refreshConditions asks the server to resend all retained conditions, e.g.
+// active alarms, to the given subscription. It does nothing if the option is
+// disabled or no event item is monitored. Failures are only logged as they must
+// not prevent the collection of data.
+//
+// The metrics channel is not read until startMonitoring returns, so a large
+// replay can fill the channels and stall gopcua's publish loop. This cannot
+// block the call, as gopcua delivers the response independently of that loop.
+func (o *subscribeClient) refreshConditions(ctx context.Context, caller methodCaller, subscriptionID uint32, activeEventItems int) {
+	if !o.Config.ConditionRefresh || activeEventItems == 0 {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(o.Config.RequestTimeout))
+	defer cancel()
+
+	res, err := caller.Call(ctx, &ua.CallMethodRequest{
+		ObjectID:       ua.NewNumericNodeID(0, id.ConditionType),
+		MethodID:       ua.NewNumericNodeID(0, id.ConditionType_ConditionRefresh),
+		InputArguments: []*ua.Variant{ua.MustVariant(subscriptionID)},
+	})
+	if err != nil {
+		// Service-level failures are returned as status code errors
+		var code ua.StatusCode
+		if errors.As(err, &code) {
+			o.Log.Warnf("Condition refresh for subscription %d failed with status code 0x%08X: %v", subscriptionID, uint32(code), err)
+		} else {
+			o.Log.Warnf("Condition refresh for subscription %d failed: %v", subscriptionID, err)
+		}
+		return
+	}
+	// The additional valid status codes are intended for data quality, so only
+	// accept a "Good" status here.
+	if res.StatusCode != ua.StatusOK {
+		o.Log.Warnf("Condition refresh for subscription %d failed with status code 0x%08X: %v", subscriptionID, uint32(res.StatusCode), res.StatusCode)
+		return
+	}
+	o.Log.Debugf("Condition refresh for subscription %d succeeded", subscriptionID)
 }
 
 func (o *subscribeClient) processReceivedNotifications() {
